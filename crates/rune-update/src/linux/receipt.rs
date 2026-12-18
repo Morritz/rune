@@ -35,6 +35,7 @@ pub enum StagedKind {
     #[default]
     AppImage,
     Unpacked,
+    Deb,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,7 +60,12 @@ impl StagedLinux {
     /// Returns `true` when this receipt is compatible with `active_channel` (accepting legacy
     /// receipts with `channel: None` and refusing any receipt tagged for a different channel).
     pub fn matches_channel(&self, active_channel: &str) -> bool {
-        match self.channel.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        match self
+            .channel
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             None => true,
             Some(ch) => ch == active_channel.trim(),
         }
@@ -364,6 +370,32 @@ pub fn stat_staged_payload(ready_dir: &Path, payload_name: &str) -> Result<Stage
         size: st.size,
         ctime_nsec: st.ctime_nsec,
     })
+}
+
+/// Magic bytes at the start of every `.deb` (`ar` archive): `!<arch>\n`.
+pub const DEB_MAGIC: &[u8] = b"!<arch>\n";
+
+/// Pure header check shared by [`validate_deb_header`] and unit tests.
+pub fn is_deb_header(bytes: &[u8]) -> bool {
+    bytes.len() >= DEB_MAGIC.len() && &bytes[..DEB_MAGIC.len()] == DEB_MAGIC
+}
+
+/// Verifies that `path` is a regular file starting with the `.deb` (`ar`) magic.
+/// The download itself is already size+checksum verified by the engine; this guards the
+/// persisted-stage path against a payload swapped for another file of identical size.
+pub fn validate_deb_header(path: &Path) -> Result<(), String> {
+    use std::io::Read as _;
+
+    let mut f = fs::File::open(path)
+        .map_err(|e| format!("could not open staged deb {}: {e}", path.display()))?;
+    let mut buf = [0u8; 8];
+    let n = f
+        .read(&mut buf)
+        .map_err(|e| format!("could not read staged deb {}: {e}", path.display()))?;
+    if n < DEB_MAGIC.len() || !is_deb_header(&buf[..n]) {
+        return Err("staged deb does not start with the ar archive magic".into());
+    }
+    Ok(())
 }
 
 fn is_valid_ready_dir_name(name: &str, sha256: &str) -> bool {
@@ -741,6 +773,8 @@ pub(super) fn inspect_persisted_stage(
         StagedKind::Unpacked => {
             verify_ready_unpacked(&ready_dir, &r.payload, package_name, r.meta(), uid)
         }
+        StagedKind::Deb => verify_ready_meta(&ready_dir, &r.payload, r.meta(), uid)
+            .and_then(|()| validate_deb_header(&ready_dir.join(&r.payload))),
     };
     match verified {
         Ok(()) if r.version == want_version && r.sha256.eq_ignore_ascii_case(want_sha) => {
@@ -771,5 +805,61 @@ pub(super) fn inspect_persisted_stage(
             fs::remove_dir_all(&ready_dir).ok();
             PersistedLookup::None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deb_header_magic() {
+        assert!(is_deb_header(b"!<arch>\n"));
+        assert!(is_deb_header(b"!<arch>\nrest-of-archive"));
+        assert!(!is_deb_header(b"!<arch>"));
+        assert!(!is_deb_header(b""));
+        assert!(!is_deb_header(b"\x7fELF\x02\x01\x01\x00"));
+    }
+
+    #[test]
+    fn validate_deb_header_accepts_ar_and_rejects_other() {
+        let dir = std::env::temp_dir().join(format!(
+            "rune-update-deb-header-test-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).ok();
+        let good = dir.join("good.deb");
+        let bad = dir.join("bad.deb");
+        fs::write(&good, b"!<arch>\ndebian-binary").ok();
+        fs::write(&bad, b"not a deb archive").ok();
+        assert!(validate_deb_header(&good).is_ok());
+        assert!(validate_deb_header(&bad).is_err());
+        assert!(validate_deb_header(&dir.join("missing.deb")).is_err());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn deb_staged_receipt_json_roundtrip() {
+        let receipt = StagedLinux {
+            kind: StagedKind::Deb,
+            version: "2.6.5".to_owned(),
+            sha256: "a".repeat(64),
+            dir: format!("ready-{}-{}-1", "a".repeat(64), std::process::id()),
+            payload: super::super::DEB_PAYLOAD_NAME.to_owned(),
+            root: None,
+            channel: Some("stable".to_owned()),
+            dev: 1,
+            ino: 2,
+            size: 3,
+            ctime_nsec: 4,
+            needs_extract_and_run: false,
+        };
+        let json = crate::json::to_vec(&receipt).expect("encode deb receipt");
+        let text = String::from_utf8(json).expect("utf8");
+        assert!(text.contains("\"kind\":\"deb\""), "{text}");
+        let back: StagedLinux = crate::json::from_str(&text).expect("decode deb receipt");
+        assert_eq!(back.kind, StagedKind::Deb);
+        assert_eq!(back.version, "2.6.5");
+        assert_eq!(back.payload, super::super::DEB_PAYLOAD_NAME);
     }
 }

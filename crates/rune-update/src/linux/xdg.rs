@@ -684,8 +684,8 @@ pub fn run_uninstall_cli(cfg: &LinuxUpdateConfig) -> i32 {
         }
     }
 }
-/// Intercepts `--apply-update`, `--install-linux`, and `--uninstall-linux` early in `main` before
-/// GUI/storage initialization.
+/// Intercepts `--apply-update`, `--install-linux`, `--uninstall-linux`, and
+/// `--rune-relaunch-after` early in `main` before GUI/storage initialization.
 pub fn run_if_asked(data_dir: impl FnOnce() -> Option<PathBuf>) {
     let first = std::env::args().nth(1);
     match first.as_deref() {
@@ -698,12 +698,13 @@ pub fn run_if_asked(data_dir: impl FnOnce() -> Option<PathBuf>) {
             let cfg = LinuxUpdateConfig::from_supervisor_env("");
             std::process::exit(run_uninstall_cli(&cfg));
         }
+        Some("--rune-relaunch-after") => super::spawn::run_relaunch_helper(),
         _ => {}
     }
 }
 
-/// Intercepts `--apply-update`, `--install-linux`, and `--uninstall-linux` using an explicit
-/// [`LinuxUpdateConfig`].
+/// Intercepts `--apply-update`, `--install-linux`, `--uninstall-linux`, and
+/// `--rune-relaunch-after` using an explicit [`LinuxUpdateConfig`].
 pub fn run_if_asked_with_config(
     data_dir: impl FnOnce() -> Option<PathBuf>,
     cfg: &LinuxUpdateConfig,
@@ -713,6 +714,7 @@ pub fn run_if_asked_with_config(
         Some("--apply-update") => std::process::exit(super::supervisor::run(data_dir(), Some(cfg))),
         Some("--install-linux") => std::process::exit(run_install_cli(cfg)),
         Some("--uninstall-linux") => std::process::exit(run_uninstall_cli(cfg)),
+        Some("--rune-relaunch-after") => super::spawn::run_relaunch_helper(),
         _ => {}
     }
 }

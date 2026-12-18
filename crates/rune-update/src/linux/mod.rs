@@ -14,8 +14,10 @@ use crate::engine::{DeltaBase, UpdateEngine};
 use crate::feed::{Feed, FeedCandidate, FeedOutcome};
 use crate::hooks::UpdateHooks;
 use crate::machine::Target;
-use crate::model::{BuildChannel, DeltaPatch, Payload, PayloadFormat, UpdateError};
-use crate::platform::{Platform, Report};
+use crate::model::{
+    BuildChannel, DeliveryMode, DeltaPatch, Payload, PayloadFormat, StagePhase, UpdateError,
+};
+use crate::platform::{Platform, Report, StageStep};
 use crate::store::UpdateStore;
 use crate::transport::Transport;
 
@@ -35,9 +37,10 @@ pub mod unpacked;
 pub mod xdg;
 
 pub use self::detect::{InstallKind, LinuxUpdateConfig, detect_install, resolve_trusted_binary};
-use self::receipt::{StagedKind, StagedMeta};
+use self::receipt::{StagedKind, StagedLinux, StagedMeta};
 
 pub(super) const PAYLOAD_NAME: &str = "update.AppImage";
+pub(super) const DEB_PAYLOAD_NAME: &str = "update.deb";
 pub(super) const SYNC_RANGE_STEP: u64 = 4 * 1024 * 1024;
 pub(super) static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -202,6 +205,9 @@ impl Linux {
                     uid,
                 )
                 .is_ok(),
+                StagedKind::Deb => {
+                    receipt::verify_ready_meta(&st.dir, DEB_PAYLOAD_NAME, st.meta, uid).is_ok()
+                }
             };
             if ok {
                 if st.version == want_version
@@ -328,9 +334,19 @@ impl Linux {
             let cancel_gen = self.engine.cancellation_generation();
             let try_one = |delta_arg: Option<(&DeltaPatch, &Path)>| {
                 delta::stage_appimage_attempt(
-                    &self.engine, self.engine.transport().as_ref(), &self.cfg, &self.updates,
-                    &stage_root, target_mode, uid, allow_any, cand, payload, delta_arg,
-                    cancel_gen, report,
+                    &self.engine,
+                    self.engine.transport().as_ref(),
+                    &self.cfg,
+                    &self.updates,
+                    &stage_root,
+                    target_mode,
+                    uid,
+                    allow_any,
+                    cand,
+                    payload,
+                    delta_arg,
+                    cancel_gen,
+                    report,
                 )
             };
             let is_cancel = |err: &UpdateError| {
@@ -349,7 +365,10 @@ impl Linux {
             }
             if out.is_none()
                 && let Some(patch) = delta::select_running_appimage_patch(
-                    payload, dest, self.engine.store().as_ref(), &self.cfg.updater.current_version,
+                    payload,
+                    dest,
+                    self.engine.store().as_ref(),
+                    &self.cfg.updater.current_version,
                 )
             {
                 match try_one(Some((&patch, dest))) {
@@ -373,6 +392,237 @@ impl Linux {
             &stage_root,
             persisted_ready_dir,
         )
+    }
+
+    /// Stages a `.deb` update by downloading the verified payload into a private `ready-*`
+    /// directory under the updates dir and persisting a `StagedKind::Deb` receipt. No delta or
+    /// extraction is involved: `dpkg` consumes the `.deb` as-is at install time.
+    fn stage_deb(
+        &self,
+        cand: &FeedCandidate,
+        payload: &Payload,
+        report: Report<'_>,
+    ) -> Result<(), String> {
+        let uid = dirfd::effective_uid();
+        let target_sha = payload.checksum.to_hex();
+        let persisted_ready_dir =
+            match self.check_reusable_stage(StagedKind::Deb, &cand.offer.version, &target_sha, uid)
+            {
+                ReuseOutcome::AlreadyReady => return Ok(()),
+                ReuseOutcome::NeedStage {
+                    persisted_ready_dir,
+                    ..
+                } => persisted_ready_dir,
+            };
+
+        let res: Result<Staged, UpdateError> = (|| {
+            receipt::ensure_private_dir(&self.updates, uid).map_err(UpdateError::io)?;
+            let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let ready_name = format!("ready-{target_sha}-{}-{seq}", std::process::id());
+            let ready_dir = self.updates.join(&ready_name);
+            if fs::symlink_metadata(&ready_dir).is_ok() {
+                return Err(UpdateError::io(format!(
+                    "could not stage deb update: {} exists",
+                    ready_dir.display()
+                )));
+            }
+            receipt::ensure_private_dir(&ready_dir, uid).map_err(UpdateError::io)?;
+            let cleanup = |e: UpdateError| {
+                fs::remove_dir_all(&ready_dir).ok();
+                e
+            };
+            let dest = self
+                .engine
+                .download_verified_payload(payload, &ready_dir, DEB_PAYLOAD_NAME, |phase| {
+                    match phase {
+                        StagePhase::Downloading { downloaded, total } => {
+                            report(
+                                StageStep::Downloading { delta: false },
+                                downloaded,
+                                total.unwrap_or(payload.size),
+                            );
+                        }
+                        StagePhase::Verifying => {
+                            report(StageStep::Verifying, payload.size, payload.size);
+                        }
+                        _ => {}
+                    }
+                })
+                .map_err(cleanup)?;
+            receipt::validate_deb_header(&dest)
+                .map_err(|e| cleanup(UpdateError::verification(e)))?;
+            let meta = receipt::stat_staged_payload(&ready_dir, DEB_PAYLOAD_NAME)
+                .map_err(|e| cleanup(UpdateError::io(e)))?;
+            let stage_channel = if cand.channel.trim().is_empty() {
+                self.engine.feed_channel()
+            } else {
+                cand.channel.clone()
+            };
+            receipt::write_staged_receipt(
+                &self.updates,
+                &StagedLinux {
+                    kind: StagedKind::Deb,
+                    version: cand.offer.version.clone(),
+                    sha256: target_sha.clone(),
+                    dir: ready_name,
+                    payload: DEB_PAYLOAD_NAME.to_owned(),
+                    root: None,
+                    channel: Some(stage_channel.clone()),
+                    dev: meta.dev,
+                    ino: meta.ino,
+                    size: meta.size,
+                    ctime_nsec: meta.ctime_nsec,
+                    needs_extract_and_run: false,
+                },
+            )
+            .map_err(|e| cleanup(UpdateError::io(e)))?;
+            Ok(Staged {
+                kind: StagedKind::Deb,
+                version: cand.offer.version.clone(),
+                dir: ready_dir.clone(),
+                path: dest,
+                sha256: target_sha,
+                meta,
+                needs_extract_and_run: false,
+                channel: Some(stage_channel),
+            })
+        })();
+
+        let res = res.map_err(|e| {
+            self.last_stage_allows_fallback.store(
+                crate::platform::stage_error_allows_fallback(&e),
+                Ordering::Release,
+            );
+            e.to_string()
+        });
+        channel::finalize_stage_result(
+            &self.updates,
+            &self.staged,
+            res,
+            &self.updates,
+            persisted_ready_dir,
+        )
+    }
+
+    /// Installs the staged `.deb` in place via `dpkg -i` (directly as root, or through `pkexec`
+    /// for unprivileged users), then spawns the `--rune-relaunch-after` helper so the host's
+    /// subsequent quit relaunches the freshly installed binary. On installer failure the staged
+    /// payload is kept for retry and the failure is recorded as `MechanismBlocked`, which the
+    /// worker degrades to the manual download-link fallback when one exists.
+    fn install_deb(&self) -> Result<(), String> {
+        let staged = self
+            .staged
+            .lock()
+            .ok()
+            .and_then(|s| s.clone())
+            .ok_or_else(|| "No staged update ready to install.".to_owned())?;
+        channel::verify_staged_channel(
+            &self.updates,
+            &staged,
+            &self.staged,
+            &self.engine.feed_channel(),
+        )?;
+        let uid = dirfd::effective_uid();
+        use crate::store::ApplyFailureKind;
+        let invalidate = |reason: String| -> Result<(), String> {
+            self.hooks.on_log(
+                true,
+                &format!(
+                    "discarding invalid staged deb update {}: {reason}",
+                    staged.dir.display()
+                ),
+            );
+            if let Ok(mut slot) = self.last_install_failure.lock() {
+                *slot = Some(crate::platform::LastApplyFailure {
+                    version: staged.version.clone(),
+                    digest: Some(staged.sha256.clone()),
+                    kind: ApplyFailureKind::VerificationFailed,
+                    message: reason.clone(),
+                });
+            }
+            receipt::clear_staged_receipt(&self.updates);
+            fs::remove_dir_all(&staged.dir).ok();
+            if let Ok(mut slot) = self.staged.lock() {
+                *slot = None;
+            }
+            Err(reason)
+        };
+        if let Err(e) = receipt::verify_ready_meta(&staged.dir, DEB_PAYLOAD_NAME, staged.meta, uid)
+            .and_then(|()| receipt::validate_deb_header(&staged.path))
+        {
+            return invalidate(e);
+        }
+
+        let Some(plan) = detect::deb_install_plan() else {
+            let message =
+                "cannot install deb update: dpkg (and pkexec for unprivileged users) is required"
+                    .to_owned();
+            if let Ok(mut slot) = self.last_install_failure.lock() {
+                *slot = Some(crate::platform::LastApplyFailure {
+                    version: staged.version.clone(),
+                    digest: Some(staged.sha256.clone()),
+                    kind: ApplyFailureKind::MechanismBlocked,
+                    message: message.clone(),
+                });
+            }
+            return Err(message);
+        };
+        let output = plan
+            .command(&staged.path)
+            .output()
+            .map_err(|e| format!("could not run deb installer: {e}"))?;
+        if !output.status.success() {
+            let mut tail = String::from_utf8_lossy(&output.stderr).into_owned();
+            if tail.trim().is_empty() {
+                tail = String::from_utf8_lossy(&output.stdout).into_owned();
+            }
+            let tail: String = tail
+                .chars()
+                .rev()
+                .take(2000)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            let message = format!("deb install failed with {}: {}", output.status, tail.trim());
+            if let Ok(mut slot) = self.last_install_failure.lock() {
+                *slot = Some(crate::platform::LastApplyFailure {
+                    version: staged.version.clone(),
+                    digest: Some(staged.sha256.clone()),
+                    kind: ApplyFailureKind::MechanismBlocked,
+                    message: message.clone(),
+                });
+            }
+            return Err(message);
+        }
+
+        // `dpkg` succeeded: the package on disk is the new build. Clear the staged state, then
+        // arrange the relaunch. The running image is now a deleted inode, so the host's own
+        // `current_exe()`-based relaunch cannot spawn the new binary; our detached helper waits
+        // for this process to exit (host quit after `RestartSucceeded`) and execs the installed
+        // path directly. A helper-spawn failure still reports success — the update is installed
+        // and the user can relaunch manually.
+        receipt::clear_staged_receipt(&self.updates);
+        fs::remove_dir_all(&staged.dir).ok();
+        if let Ok(mut slot) = self.staged.lock() {
+            *slot = None;
+        }
+        let installed = Path::new("/usr/bin").join(&self.cfg.package_name);
+        let helper_exe = self
+            .helper_exe_override
+            .as_deref()
+            .unwrap_or_else(|| Path::new("/proc/self/exe"));
+        let args: Vec<OsString> =
+            rune_core::handoff::without_relaunch_drops(std::env::args_os().skip(1).collect());
+        if let Err(e) =
+            spawn::spawn_relaunch_after(helper_exe, std::process::id(), &installed, &args)
+        {
+            self.hooks.on_log(
+                true,
+                &format!("installed deb update but could not spawn relaunch helper: {e}"),
+            );
+        }
+        Ok(())
     }
 
     fn hand_off(&self, relaunch: bool) -> Result<(), String> {
@@ -563,6 +813,35 @@ impl Platform for Linux {
         if matches!(self.kind, InstallKind::UnpackedInPlace { .. }) && !is_zst_payload {
             return Ok(Some(external()));
         }
+        // `.deb` installs update in-app when the feed offers an in-app-restart Installer payload
+        // and a trusted `dpkg`/`pkexec` installer plan exists (mirrors the Windows/macOS
+        // mechanism-blocked degradation to the external download below).
+        if matches!(self.kind, InstallKind::Deb)
+            && cand.offer.delivery == DeliveryMode::InAppRestart
+            && cand
+                .offer
+                .payload
+                .as_ref()
+                .is_some_and(|p| p.format == PayloadFormat::Installer)
+            && detect::deb_install_plan().is_some()
+        {
+            let exe_path = Path::new("/usr/bin").join(&self.cfg.package_name);
+            if exe_path.is_file()
+                && self
+                    .engine
+                    .store()
+                    .load()
+                    .ok()
+                    .is_some_and(|d| d.is_mechanism_blocked(&cand.offer.version))
+                && let Some(installer_url) = self.canonical_installer_url()
+            {
+                return Ok(Some(Target::External {
+                    version: cand.offer.version,
+                    url: installer_url,
+                }));
+            }
+            return Ok(Some(Target::Restart(cand.offer.version)));
+        }
         if !self.is_in_place() {
             return Ok(Some(external()));
         }
@@ -651,14 +930,19 @@ impl Platform for Linux {
                 payload,
                 report,
             ),
-            InstallKind::AppImageExternal | InstallKind::Deb | InstallKind::Rpm => {
+            InstallKind::Deb => self.stage_deb(&cand, payload, report),
+            InstallKind::AppImageExternal | InstallKind::Rpm => {
                 Err("Linux builds update from a download".to_owned())
             }
         }
     }
 
     fn install(&self) -> Result<(), String> {
-        self.hand_off(true)
+        if matches!(self.kind, InstallKind::Deb) {
+            self.install_deb()
+        } else {
+            self.hand_off(true)
+        }
     }
 
     fn relaunches(&self) -> bool {
@@ -688,7 +972,7 @@ impl Platform for Linux {
         detect::open_external_url_system(url)
     }
     fn fallback_download_url(&self) -> Option<String> {
-        self.is_in_place()
+        (self.is_in_place() || matches!(self.kind, InstallKind::Deb))
             .then(|| self.canonical_installer_url())
             .flatten()
     }
@@ -696,6 +980,9 @@ impl Platform for Linux {
         self.staged.lock().ok().is_some_and(|s| s.is_some())
     }
     fn is_install_intact(&self) -> bool {
+        if matches!(self.kind, InstallKind::Deb) {
+            return Path::new("/usr/bin").join(&self.cfg.package_name).is_file();
+        }
         self.installed_exe_path().is_some_and(|p| p.is_file())
     }
     fn take_last_error(&self) -> Option<String> {

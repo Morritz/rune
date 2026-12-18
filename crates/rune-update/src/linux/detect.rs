@@ -49,7 +49,7 @@ impl InstallKind {
             InstallKind::UnpackedInPlace { .. } => "Unpacked (in-place)",
             InstallKind::AppImageInPlace { .. } => "AppImage (in-place)",
             InstallKind::AppImageExternal => "AppImage (download link)",
-            InstallKind::Deb => "Deb (download link)",
+            InstallKind::Deb => "Deb (in-app install)",
             InstallKind::Rpm => "Rpm (download link)",
         }
     }
@@ -109,6 +109,54 @@ pub fn resolve_trusted_binary(name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// How a staged `.deb` can be installed with privileges: directly as root, or via `pkexec`
+/// (which uses the session's polkit authentication agent) for unprivileged users.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum DebInstall {
+    Direct(PathBuf),
+    Pkexec { tool: PathBuf, dpkg: PathBuf },
+}
+
+impl DebInstall {
+    /// Builds the installer [`Command`] for `deb_path`. Environment (e.g. `DISPLAY`,
+    /// `DBUS_SESSION_BUS_ADDRESS`) is inherited so `pkexec` can reach the polkit agent.
+    pub(super) fn command(&self, deb_path: &Path) -> Command {
+        let mut cmd = match self {
+            DebInstall::Direct(dpkg) => Command::new(dpkg),
+            DebInstall::Pkexec { tool, dpkg } => {
+                let mut cmd = Command::new(tool);
+                cmd.arg(dpkg);
+                cmd
+            }
+        };
+        cmd.arg("-i").arg("--").arg(deb_path);
+        cmd.stdin(Stdio::null());
+        cmd
+    }
+}
+
+/// Pure resolution logic behind [`deb_install_plan`], kept filesystem-free for tests.
+fn deb_install_plan_with(
+    dpkg: Option<PathBuf>,
+    pkexec: Option<PathBuf>,
+    euid: u32,
+) -> Option<DebInstall> {
+    let dpkg = dpkg?;
+    if euid == 0 {
+        return Some(DebInstall::Direct(dpkg));
+    }
+    pkexec.map(|tool| DebInstall::Pkexec { tool, dpkg })
+}
+
+/// Returns the trusted `.deb` installer plan, requiring `dpkg` plus (for non-root) `pkexec`.
+pub(super) fn deb_install_plan() -> Option<DebInstall> {
+    deb_install_plan_with(
+        resolve_trusted_binary("dpkg"),
+        resolve_trusted_binary("pkexec"),
+        dirfd::effective_uid(),
+    )
 }
 
 fn dpkg_arch() -> &'static str {
@@ -636,7 +684,10 @@ pub fn sweep_stale_siblings(
     }
     let deadline = rune_core::time::now() + Duration::from_millis(200);
     while rune_core::time::now() < deadline {
-        if targets.iter().all(|&rpid| crate::tx::sys::pid_is_gone(rpid)) {
+        if targets
+            .iter()
+            .all(|&rpid| crate::tx::sys::pid_is_gone(rpid))
+        {
             break;
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -760,4 +811,79 @@ pub fn platform(
         Arc::new(crate::hooks::DefaultHooks),
     )?;
     Some(Arc::new(backend))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deb_install_plan_requires_dpkg_and_pkexec_for_non_root() {
+        let dpkg = PathBuf::from("/usr/bin/dpkg");
+        let pkexec = PathBuf::from("/usr/bin/pkexec");
+        // Root installs directly with dpkg.
+        assert_eq!(
+            deb_install_plan_with(Some(dpkg.clone()), None, 0),
+            Some(DebInstall::Direct(dpkg.clone()))
+        );
+        assert_eq!(
+            deb_install_plan_with(Some(dpkg.clone()), Some(pkexec.clone()), 0),
+            Some(DebInstall::Direct(dpkg.clone()))
+        );
+        // Unprivileged users additionally need pkexec.
+        assert_eq!(
+            deb_install_plan_with(Some(dpkg.clone()), Some(pkexec.clone()), 1000),
+            Some(DebInstall::Pkexec {
+                tool: pkexec,
+                dpkg: dpkg.clone()
+            })
+        );
+        assert_eq!(deb_install_plan_with(Some(dpkg), None, 1000), None);
+        // dpkg is always required.
+        assert_eq!(
+            deb_install_plan_with(None, Some(PathBuf::from("/usr/bin/pkexec")), 0),
+            None
+        );
+        assert_eq!(deb_install_plan_with(None, None, 1000), None);
+    }
+
+    #[test]
+    fn deb_install_command_shapes() {
+        let deb = Path::new("/tmp/update.deb");
+        let direct = DebInstall::Direct(PathBuf::from("/usr/bin/dpkg")).command(deb);
+        let direct_argv: Vec<String> = direct
+            .get_program()
+            .to_str()
+            .into_iter()
+            .chain(direct.get_args().map(|a| a.to_str().unwrap_or("")))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            direct_argv,
+            ["/usr/bin/dpkg", "-i", "--", "/tmp/update.deb"]
+        );
+
+        let via_pkexec = DebInstall::Pkexec {
+            tool: PathBuf::from("/usr/bin/pkexec"),
+            dpkg: PathBuf::from("/usr/bin/dpkg"),
+        }
+        .command(deb);
+        let pkexec_argv: Vec<String> = via_pkexec
+            .get_program()
+            .to_str()
+            .into_iter()
+            .chain(via_pkexec.get_args().map(|a| a.to_str().unwrap_or("")))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            pkexec_argv,
+            [
+                "/usr/bin/pkexec",
+                "/usr/bin/dpkg",
+                "-i",
+                "--",
+                "/tmp/update.deb"
+            ]
+        );
+    }
 }

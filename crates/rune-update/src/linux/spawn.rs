@@ -735,3 +735,137 @@ pub use super::detect::sweep_stale_siblings;
 pub(super) use super::appimage::reap_or_kill_child;
 
 pub(super) use super::appimage::wait_for_old_exit;
+
+/// Hidden argv flag intercepted early in `main` (see `xdg::run_if_asked`): the spawned helper
+/// waits for the given PID to exit, then `exec`s the installed binary at the given path with the
+/// remaining arguments. Used after a `.deb` update replaces `/usr/bin/<package>` in place, where
+/// the host framework's own relaunch (`std::env::current_exe`) would resolve to the deleted old
+/// inode (`/proc/self/exe` gains a ` (deleted)` suffix) and fail to spawn the new build.
+pub(super) const RELAUNCH_AFTER_FLAG: &str = "--rune-relaunch-after";
+
+/// Longest the relaunch helper waits for the previous process to exit.
+const RELAUNCH_WAIT_TIMEOUT: Duration = Duration::from_secs(150);
+const RELAUNCH_POLL: Duration = Duration::from_millis(100);
+
+/// Environment variables never carried into a relaunched process (live-instance and inspector
+/// state from the exiting process), mirroring the host framework's relaunch scrubbing.
+const RELAUNCH_SCRUB_ENV: [&str; 4] = [
+    "RUNE_RELAUNCH_AFTER",
+    "RUNE_INSTANCE_HANDED",
+    "RUNE_INSPECT_SOCKET",
+    "RUNE_INSPECT_BACKGROUND",
+];
+
+/// Pure parser for `--rune-relaunch-after <pid> <exe> [args...]`.
+fn parse_relaunch_after_args<I>(args: I) -> Option<(u32, PathBuf, Vec<OsString>)>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut it = args.into_iter();
+    let pid: u32 = it.next()?.to_str()?.parse().ok()?;
+    let exe = PathBuf::from(it.next()?);
+    if exe.as_os_str().is_empty() {
+        return None;
+    }
+    Some((pid, exe, it.collect()))
+}
+
+/// Spawns a detached `helper_exe --rune-relaunch-after <wait_pid> <exe> [args...]` helper.
+/// `helper_exe` is typically `/proc/self/exe`, which stays executable even after the installed
+/// file at that path has been replaced by `dpkg`.
+pub(super) fn spawn_relaunch_after(
+    helper_exe: &Path,
+    wait_pid: u32,
+    exe: &Path,
+    args: &[OsString],
+) -> Result<(), String> {
+    let mut cmd = Command::new(helper_exe);
+    cmd.arg(RELAUNCH_AFTER_FLAG)
+        .arg(wait_pid.to_string())
+        .arg(exe)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    for var in RELAUNCH_SCRUB_ENV {
+        cmd.env_remove(var);
+    }
+    cmd.spawn().map(drop).map_err(|e| {
+        format!(
+            "could not spawn relaunch helper {}: {e}",
+            helper_exe.display()
+        )
+    })
+}
+
+/// Runs the `--rune-relaunch-after` helper from this process's argv: waits for the old process
+/// to exit (bounded), then `exec`s the installed binary. Never returns on success;
+/// exits the process with a nonzero code on any failure.
+pub(super) fn run_relaunch_helper() -> ! {
+    let Some((pid, exe, args)) = parse_relaunch_after_args(std::env::args_os().skip(2)) else {
+        eprintln!("rune-update: malformed {RELAUNCH_AFTER_FLAG} invocation");
+        std::process::exit(2);
+    };
+    let deadline = now() + RELAUNCH_WAIT_TIMEOUT;
+    while super::receipt::pid_alive(pid) && pid != std::process::id() {
+        if now() >= deadline {
+            eprintln!(
+                "rune-update: timed out waiting for pid {pid} to exit before relaunching {}",
+                exe.display()
+            );
+            std::process::exit(1);
+        }
+        std::thread::sleep(RELAUNCH_POLL);
+    }
+    let mut cmd = Command::new(&exe);
+    cmd.args(&args);
+    for var in RELAUNCH_SCRUB_ENV {
+        cmd.env_remove(var);
+    }
+    let err = cmd.exec();
+    eprintln!("rune-update: could not relaunch {}: {err}", exe.display());
+    std::process::exit(1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_relaunch_after_args_happy_path() {
+        let got = parse_relaunch_after_args([
+            OsString::from("4242"),
+            OsString::from("/usr/bin/opencode"),
+            OsString::from("--flag"),
+            OsString::from("value with spaces"),
+        ]);
+        assert_eq!(
+            got,
+            Some((
+                4242,
+                PathBuf::from("/usr/bin/opencode"),
+                vec![
+                    OsString::from("--flag"),
+                    OsString::from("value with spaces")
+                ]
+            ))
+        );
+    }
+
+    #[test]
+    fn parse_relaunch_after_args_rejects_malformed() {
+        assert_eq!(parse_relaunch_after_args([] as [OsString; 0]), None);
+        assert_eq!(
+            parse_relaunch_after_args([OsString::from("not-a-pid"), OsString::from("/usr/bin/x")]),
+            None
+        );
+        // Missing exe path.
+        assert_eq!(parse_relaunch_after_args([OsString::from("42")]), None);
+        // Empty exe path.
+        assert_eq!(
+            parse_relaunch_after_args([OsString::from("42"), OsString::from("")]),
+            None
+        );
+    }
+}
